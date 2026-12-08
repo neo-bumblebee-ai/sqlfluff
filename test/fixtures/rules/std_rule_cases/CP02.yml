@@ -717,3 +717,52 @@ test_fail_ansi_mixed_case_identifiers:
     rules:
       capitalisation.identifiers:
         extended_capitalisation_policy: lower
+
+test_fail_snowflake_named_argument_upper:
+  # Named argument names are unquoted identifiers. CP02 should recase them.
+  # https://github.com/sqlfluff/sqlfluff/issues/9435
+  fail_str: |
+    SELECT VALUE
+    FROM T, LATERAL FLATTEN(input => T.ARR, outer => TRUE);
+
+    SELECT GENERATOR(rowcount => 10);
+  fix_str: |
+    SELECT VALUE
+    FROM T, LATERAL FLATTEN(INPUT => T.ARR, OUTER => TRUE);
+
+    SELECT GENERATOR(ROWCOUNT => 10);
+  configs:
+    core:
+      dialect: snowflake
+    rules:
+      capitalisation.identifiers:
+        extended_capitalisation_policy: upper
+
+test_fail_snowflake_named_argument_lower:
+  fail_str: |
+    SELECT VALUE
+    FROM T, LATERAL FLATTEN(INPUT => T.ARR, PATH => 'a', OUTER => TRUE);
+
+    SELECT udf_concatenate_strings(first_arg => 'one', SECOND_ARG => 'two');
+  fix_str: |
+    SELECT value
+    FROM t, LATERAL FLATTEN(input => t.arr, path => 'a', outer => TRUE);
+
+    SELECT udf_concatenate_strings(first_arg => 'one', second_arg => 'two');
+  configs:
+    core:
+      dialect: snowflake
+    rules:
+      capitalisation.identifiers:
+        extended_capitalisation_policy: lower
+
+test_pass_snowflake_named_argument_upper:
+  pass_str: |
+    SELECT VALUE
+    FROM T, LATERAL FLATTEN(INPUT => T.ARR, OUTER => TRUE);
+  configs:
+    core:
+      dialect: snowflake
+    rules:
+      capitalisation.identifiers:
+        extended_capitalisation_policy: upper
