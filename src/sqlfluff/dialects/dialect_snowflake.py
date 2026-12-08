@@ -2683,15 +2683,22 @@ class SamplingExpressionSegment(ansi.SamplingExpressionSegment):
 
 
 class NamedParameterExpressionSegment(BaseSegment):
-    """A keyword expression.
+    """A named argument to a function or procedure.
 
-    e.g. 'input => custom_fields'
+    e.g. ``FLATTEN(input => t.arr)``. The name is an unquoted identifier.
 
+    https://docs.snowflake.com/en/developer-guide/udf/udf-calling-sql
     """
 
-    type = "snowflake_keyword_expression"
+    type = "named_argument"
     match_grammar = Sequence(
-        Ref("ParameterNameSegment"),
+        # Ordinary names are unquoted identifiers, so CP02 can see them.
+        # Reserved keywords and quoted names are not naked identifiers;
+        # keep the old parameter match so those still parse.
+        OneOf(
+            Ref("NakedIdentifierSegment"),
+            Ref("ParameterNameSegment"),
+        ),
         Ref("ParameterAssignerSegment"),
         OneOf(
             Ref("LiteralGrammar"),

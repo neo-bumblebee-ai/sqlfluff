@@ -1,0 +1,155 @@
+# YML test files are auto-generated from SQL files and should not be edited by
+# hand. To help enforce this, the "hash" field in the file must match a hash
+# computed by SQLFluff when running the tests. Please run
+# `python test/generate_parse_fixture_yml.py`  to generate them after adding or
+# altering SQL files.
+_hash: 121a687632dcd2474ff91e7dde9a1142f848e295d51cfe6a41683b32ac0b3486
+file:
+- statement:
+    select_statement:
+      select_clause:
+        keyword: SELECT
+        select_clause_element:
+          column_reference:
+            naked_identifier: VALUE
+      from_clause:
+      - keyword: FROM
+      - from_expression:
+          from_expression_element:
+            table_expression:
+              table_reference:
+                naked_identifier: T
+      - comma: ','
+      - from_expression:
+          from_expression_element:
+            keyword: LATERAL
+            table_expression:
+              function:
+                function_name:
+                  function_name_identifier: FLATTEN
+                function_contents:
+                  bracketed:
+                  - start_bracket: (
+                  - named_argument:
+                      naked_identifier: input
+                      parameter_assigner: =>
+                      column_reference:
+                      - naked_identifier: T
+                      - dot: .
+                      - naked_identifier: ARR
+                  - comma: ','
+                  - named_argument:
+                      naked_identifier: path
+                      parameter_assigner: =>
+                      quoted_literal: "'a'"
+                  - comma: ','
+                  - named_argument:
+                      naked_identifier: outer
+                      parameter_assigner: =>
+                      boolean_literal: 'TRUE'
+                  - comma: ','
+                  - named_argument:
+                      naked_identifier: recursive
+                      parameter_assigner: =>
+                      boolean_literal: 'FALSE'
+                  - comma: ','
+                  - named_argument:
+                      naked_identifier: mode
+                      parameter_assigner: =>
+                      quoted_literal: "'BOTH'"
+                  - end_bracket: )
+- statement_terminator: ;
+- statement:
+    select_statement:
+      select_clause:
+        keyword: SELECT
+        select_clause_element:
+          function:
+            function_name:
+              function_name_identifier: GENERATOR
+            function_contents:
+              bracketed:
+                start_bracket: (
+                named_argument:
+                  naked_identifier: rowcount
+                  parameter_assigner: =>
+                  numeric_literal: '10'
+                end_bracket: )
+- statement_terminator: ;
+- statement:
+    select_statement:
+      select_clause:
+        keyword: SELECT
+        select_clause_element:
+          function:
+            function_name:
+              function_name_identifier: udf_concatenate_strings
+            function_contents:
+              bracketed:
+              - start_bracket: (
+              - named_argument:
+                  naked_identifier: first_arg
+                  parameter_assigner: =>
+                  quoted_literal: "'one'"
+              - comma: ','
+              - named_argument:
+                  naked_identifier: second_arg
+                  parameter_assigner: =>
+                  quoted_literal: "'two'"
+              - comma: ','
+              - named_argument:
+                  naked_identifier: third_arg
+                  parameter_assigner: =>
+                  quoted_literal: "'three'"
+              - end_bracket: )
+- statement_terminator: ;
+- statement:
+    select_statement:
+      select_clause:
+        keyword: SELECT
+        select_clause_element:
+          function:
+            function_name:
+              function_name_identifier: udf_concatenate_strings
+            function_contents:
+              bracketed:
+              - start_bracket: (
+              - expression:
+                  quoted_literal: "'one'"
+              - comma: ','
+              - expression:
+                  quoted_literal: "'two'"
+              - comma: ','
+              - named_argument:
+                  naked_identifier: third_arg
+                  parameter_assigner: =>
+                  quoted_literal: "'three'"
+              - end_bracket: )
+- statement_terminator: ;
+- statement:
+    select_statement:
+      select_clause:
+        keyword: SELECT
+        select_clause_element:
+          function:
+            function_name:
+              function_name_identifier: my_udf
+            function_contents:
+              bracketed:
+              - start_bracket: (
+              - named_argument:
+                  naked_identifier: _arg
+                  parameter_assigner: =>
+                  numeric_literal: '1'
+              - comma: ','
+              - named_argument:
+                  naked_identifier: arg$
+                  parameter_assigner: =>
+                  numeric_literal: '2'
+              - comma: ','
+              - named_argument:
+                  naked_identifier: rowcount
+                  parameter_assigner: =>
+                  numeric_literal: '10'
+              - end_bracket: )
+- statement_terminator: ;
