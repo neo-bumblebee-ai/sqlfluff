@@ -211,6 +211,75 @@ def _run_templater_and_verify_result(
     assert not lexing_violations
 
 
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        ("", ""),
+        ("\n", "\n"),
+        ("  \n", "  \n"),
+        ("{{ '' }}", ""),
+        ("{{ config(materialized='table') }}", ""),
+        ("{% if false %}select 1{% endif %}", ""),
+        ("{{ '' -}}\n", ""),
+        ("{# empty model -#}\n", ""),
+        ("select 1\n", "select 1\n"),
+        ("select {{ 1 }} -- -}}\n", "select 1 -- -}}\n"),
+        ("select {{ 1 }} -- -#}\n", "select 1 -- -#}\n"),
+        ("select {{ 1 }} -- -%}\n", "select 1 -- -%}\n"),
+        ("select {{ 1 -}}\n", "select 1"),
+        ("select 1 {# comment -#}\n", "select 1 "),
+        ("{% if true %}select 1{% endif -%}\n", "select 1"),
+        ("{% raw %}select 1{% endraw -%}\n", "select 1"),
+    ],
+)
+@mock.patch("dbt.adapters.postgres.impl.PostgresAdapter.set_relations_cache")
+def test__templater_dbt_empty_output(
+    _set_relations_cache, project_dir, dbt_templater, dbt_fluff_config, source, expected
+):
+    """Empty models and templates may successfully compile to an empty string."""
+    path = Path(project_dir) / "models/my_new_project/empty_model.sql"
+    path.write_text(source)
+    config = FluffConfig(configs=dbt_fluff_config)
+    try:
+        templated_file, violations = dbt_templater.process(
+            in_str=source, fname=str(path), config=config
+        )
+    finally:
+        path.unlink()
+
+    assert not violations
+    assert templated_file.source_str == source
+    assert templated_file.templated_str == expected
+    _, lexing_violations = Lexer(config=config).lex(templated_file)
+    assert not lexing_violations
+
+
+@pytest.mark.parametrize("source", ["", "select 1\n"])
+@mock.patch("dbt.adapters.postgres.impl.PostgresAdapter.set_relations_cache")
+def test__templater_dbt_missing_compiled_output(
+    _set_relations_cache, project_dir, dbt_templater, dbt_fluff_config, source
+):
+    """A missing compilation result remains an error, even for an empty source."""
+    from dbt.compilation import Compiler
+
+    path = Path(project_dir) / "models/my_new_project/missing_compilation.sql"
+    path.write_text(source)
+    config = FluffConfig(configs=dbt_fluff_config)
+    compile_node = Compiler.compile_node
+
+    def missing_compiled_output(*args, **kwargs):
+        node = compile_node(*args, **kwargs)
+        node.compiled_code = None
+        return node
+
+    try:
+        with mock.patch.object(Compiler, "compile_node", new=missing_compiled_output):
+            with pytest.raises(SQLTemplaterError, match="compilation failed silently"):
+                dbt_templater.process(in_str=source, fname=str(path), config=config)
+    finally:
+        path.unlink()
+
+
 def _get_fixture_path(template_output_folder_path, fname):
     fixture_path: Path = template_output_folder_path / fname  # Default fixture location
     dbt_version_specific_fixture_folder = "dbt_utils_0.8.0"
@@ -395,6 +464,162 @@ def test__templater_dbt_skips_file(
         dbt_templater.process(
             in_str="",
             fname=os.path.join(project_dir, path),
+            config=FluffConfig(configs=dbt_fluff_config),
+        )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # Defined under tests/generic/, so dbt stores it as a macro.
+        "tests/generic/test_not_empty.sql",
+        # Same `{% test %}` block outside tests/generic/. dbt parses that as a
+        # singular test and compiles it to an empty string.
+        "tests/generic_test_definition.sql",
+    ],
+)
+def test__templater_dbt_lints_generic_test(
+    path,
+    dbt_templater,
+    project_dir,
+    dbt_fluff_config,
+):
+    """Generic test definitions should lint, not fail compilation.
+
+    Regression test for https://github.com/sqlfluff/sqlfluff/issues/6939.
+    """
+    fname = os.path.join(project_dir, path)
+    source = Path(fname).read_text()
+    config = FluffConfig(configs=dbt_fluff_config)
+    templated_file, violations = dbt_templater.process(
+        in_str=source,
+        fname=fname,
+        config=config,
+    )
+    assert violations == []
+    assert "from model" in templated_file.templated_str
+    assert "column_name" in templated_file.templated_str
+    assert "orders" in templated_file.templated_str
+    # The rendered identifier maps back to the jinja variable in the source.
+    idx = templated_file.templated_str.index("column_name")
+    mapped = templated_file.templated_slice_to_source_slice(
+        slice(idx, idx + len("column_name"))
+    )
+    assert "column_name" in source[mapped.start : mapped.stop]
+
+    linter = Linter(
+        config=FluffConfig(configs=dbt_fluff_config, overrides={"rules": "LT01"})
+    )
+    linted = linter.lint_path(fname)
+    assert len(linted.files) == 1
+    assert linted.files[0].check_tuples() == [("LT01", 3, 11)]
+
+
+def test__templater_dbt_generic_test_skips_macros_without_path(
+    dbt_templater, project_dir, dbt_fluff_config
+):
+    """Macros with no file path are ignored while looking for a generic test."""
+    fname = os.path.join(project_dir, "tests/generic/test_not_empty.sql")
+    config = FluffConfig(configs=dbt_fluff_config)
+    dbt_templater.process(
+        in_str=Path(fname).read_text(),
+        fname=fname,
+        config=config,
+    )
+
+    class _MacroWithoutPath:
+        original_file_path = ""
+        macro_sql = "{% test t(model) %}select 1{% endtest %}"
+
+    dbt_templater.dbt_manifest.macros["macro.missing_path"] = _MacroWithoutPath()
+    # An empty path joined to the project dir is the project dir itself, so
+    # without the guard this fake generic test would match.
+    assert dbt_templater._is_generic_test_file(Path(project_dir).resolve()) is False
+
+
+def test__templater_dbt_lints_generic_test_after_helper_macro(
+    dbt_templater, project_dir, dbt_fluff_config
+):
+    """A generic test in macros/ is linted even if a helper macro comes first.
+
+    dbt stores each block in the file as its own macro, so the helper is found
+    before the test when looking the file up in the manifest.
+    """
+    fname = os.path.join(project_dir, "macros/generic_test_with_helper.sql")
+    templated_file, violations = dbt_templater.process(
+        in_str=Path(fname).read_text(),
+        fname=fname,
+        config=FluffConfig(configs=dbt_fluff_config),
+    )
+    assert violations == []
+    assert "from model" in templated_file.templated_str
+    assert "column_name is null" in templated_file.templated_str
+
+
+def test__templater_dbt_generic_test_uses_configured_vars(
+    dbt_templater, project_dir, dbt_fluff_config
+):
+    """``var()`` in a generic test returns values from the dbt context config."""
+    fname = os.path.join(project_dir, "tests/generic/test_not_empty.sql")
+    config = deepcopy(dbt_fluff_config)
+    config["templater"]["dbt"]["context"] = {"min_rows": 5}
+    templated_file, violations = dbt_templater.process(
+        in_str=(
+            "{% test t(model) %}\n"
+            "select 1 from {{ model }}\n"
+            "having count(*) < {{ var('min_rows') }}"
+            " and {{ var('unset', 'fallback') }} = {{ var('missing') }}\n"
+            "{% endtest %}\n"
+        ),
+        fname=fname,
+        config=FluffConfig(configs=config),
+    )
+    assert violations == []
+    assert "count(*) < 5 and fallback = item" in templated_file.templated_str
+
+
+def test__templater_dbt_generic_test_keeps_builtin_names(
+    dbt_templater, project_dir, dbt_fluff_config
+):
+    """A test argument named like a builtin must not replace that builtin."""
+    fname = os.path.join(project_dir, "tests/generic/test_not_empty.sql")
+    source = (
+        "{% test test_not_empty(model, ref) %}\n"
+        "select 1 from {{ model }} where {{ ref('orders') }} is null\n"
+        "{% endtest %}\n"
+    )
+    templated_file, violations = dbt_templater.process(
+        in_str=source,
+        fname=fname,
+        config=FluffConfig(configs=dbt_fluff_config),
+    )
+    assert violations == []
+    assert "from model" in templated_file.templated_str
+    assert "orders" in templated_file.templated_str
+
+
+def test__templater_dbt_generic_test_reraises_templater_error(
+    dbt_templater, project_dir, dbt_fluff_config
+):
+    """Rendering a builtin as a value is still a templater error."""
+    fname = os.path.join(project_dir, "tests/generic/test_not_empty.sql")
+    with pytest.raises(SQLTemplaterError, match="Unable to render builtin callable"):
+        dbt_templater.process(
+            in_str="{% test t(model) %}\nselect {{ ref }}\n{% endtest %}\n",
+            fname=fname,
+            config=FluffConfig(configs=dbt_fluff_config),
+        )
+
+
+def test__templater_dbt_generic_test_wraps_render_failure(
+    dbt_templater, project_dir, dbt_fluff_config
+):
+    """A broken test template is reported as a templater error."""
+    fname = os.path.join(project_dir, "tests/generic/test_not_empty.sql")
+    with pytest.raises(SQLTemplaterError, match="could not render generic test"):
+        dbt_templater.process(
+            in_str="{% test t(model) %}{% endtest %",
+            fname=fname,
             config=FluffConfig(configs=dbt_fluff_config),
         )
 
