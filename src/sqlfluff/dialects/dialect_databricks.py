@@ -439,6 +439,9 @@ databricks_dialect.replace(
         before=Ref.keyword("STREAMING", optional=True),
         remove=[Ref.keyword("STREAMING", optional=True)],
     ),
+    # `ANALYZE TABLE ... COMPUTE DELTA STATISTICS`
+    # https://docs.databricks.com/aws/en/sql/language-manual/sql-ref-syntax-aux-analyze-table
+    AnalyzeTableDeltaGrammar=Ref.keyword("DELTA"),
     # https://docs.databricks.com/en/sql/language-manual/sql-ref-syntax-aux-describe-volume.html
     DescribeObjectGrammar=sparksql_dialect.get_grammar("DescribeObjectGrammar").copy(
         insert=[
@@ -849,12 +852,12 @@ class IdentifierClauseSegment(BaseSegment):
 class ObjectReferenceSegment(ansi.ObjectReferenceSegment):
     """A reference to an object."""
 
-    # Allow whitespace
+    # Allow whitespace around the dots, e.g. `cat . sch . tbl`
     match_grammar: Matchable = Delimited(
         OneOf(Ref("SingleIdentifierGrammar"), Ref("IdentifierClauseSegment")),
         delimiter=Ref("ObjectReferenceDelimiterGrammar"),
         terminators=[Ref("ObjectReferenceTerminatorGrammar")],
-        allow_gaps=False,
+        allow_gaps=True,
     )
 
 
@@ -902,19 +905,23 @@ class TableExpressionSegment(sparksql.TableExpressionSegment):
 
 
 class FromExpressionElementSegment(sparksql.FromExpressionElementSegment):
-    """A table in a FROM clause, with Databricks `STREAM` support.
+    """A table in a FROM clause, with Databricks `STREAM` and `LATERAL` support.
 
     `STREAM` marks a streaming read (`FROM STREAM read_files(…)`,
     `FROM STREAM source`), but it may only be a prefix keyword when a table
     expression follows it. Making it a plain optional prefix, as the shared
     grammar allows, makes a table named `stream` unparsable.
+
+    `LATERAL` lets a table function or subquery refer to the tables before it
+    (`CROSS JOIN LATERAL EXPLODE(s.x)`).
+    https://docs.databricks.com/aws/en/sql/language-manual/sql-ref-syntax-qry-select-table-reference
     """
 
     match_grammar = sparksql.FromExpressionElementSegment.match_grammar.copy(
         insert=[
             OneOf(
                 Sequence(
-                    "STREAM",
+                    OneOf("STREAM", "LATERAL"),
                     OptionallyBracketed(Ref("TableExpressionSegment")),
                 ),
                 OptionallyBracketed(Ref("TableExpressionSegment")),
@@ -923,7 +930,7 @@ class FromExpressionElementSegment(sparksql.FromExpressionElementSegment):
         at=0,
         remove=[
             Ref("PreTableFunctionKeywordsGrammar", optional=True),
-            OptionallyBracketed(Ref("TableExpressionSegment")),
+            Ref("LateralTableExpressionGrammar"),
         ],
     )
 
@@ -942,7 +949,7 @@ class CatalogReferenceSegment(ansi.ObjectReferenceSegment):
             OneOf(Ref("SingleIdentifierGrammar"), Ref("IdentifierClauseSegment")),
             delimiter=Ref("ObjectReferenceDelimiterGrammar"),
             terminators=[Ref("ObjectReferenceTerminatorGrammar")],
-            allow_gaps=False,
+            allow_gaps=True,
         ),
         Ref("ParameterizedSegment"),
     )
@@ -4126,17 +4133,23 @@ class FunctionNameSegment(BaseSegment):
         # Project name, schema identifier, etc.
         AnyNumberOf(
             Sequence(
-                Ref("SingleIdentifierGrammar"),
+                OneOf(
+                    Ref("SingleIdentifierGrammar"),
+                    Ref("IdentifierClauseSegment"),
+                ),
                 Ref("DotSegment"),
             ),
             terminators=[Ref("BracketedSegment")],
         ),
         # Base function name. `TABLE(...)` is a table argument, not a function
         # call, and Databricks' function names would otherwise accept it.
-        Ref(
-            "FunctionNameIdentifierSegment",
-            terminators=[Ref("BracketedSegment")],
-            exclude=Ref.keyword("TABLE"),
+        OneOf(
+            Ref(
+                "FunctionNameIdentifierSegment",
+                terminators=[Ref("BracketedSegment")],
+                exclude=Ref.keyword("TABLE"),
+            ),
+            Ref("IdentifierClauseSegment"),
         ),
         allow_gaps=False,
     )
@@ -4296,7 +4309,7 @@ class CDCSpecificationSegment(BaseSegment):
         Sequence(
             "SEQUENCE",
             "BY",
-            Ref("ColumnReferenceSegment"),
+            OneOf(Ref("FunctionSegment"), Ref("ColumnReferenceSegment")),
         ),
         Sequence(
             "COLUMNS",
