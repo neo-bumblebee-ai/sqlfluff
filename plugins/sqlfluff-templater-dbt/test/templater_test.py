@@ -598,6 +598,11 @@ def test__templater_dbt_generic_test_keeps_builtin_names(
     assert "orders" in templated_file.templated_str
 
 
+def test__templater_dbt_generic_test_vars_without_config(dbt_templater):
+    """With no config there are no dbt vars to pass to a generic test."""
+    assert dbt_templater._generic_test_vars(None) == {}
+
+
 def test__templater_dbt_generic_test_reraises_templater_error(
     dbt_templater, project_dir, dbt_fluff_config
 ):
