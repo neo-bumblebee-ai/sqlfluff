@@ -64,21 +64,38 @@ class PositionMarker:
         return self.to_source_string()
 
     def __gt__(self, other: "PositionMarker") -> bool:
-        return self.working_loc > other.working_loc
+        return self.working_line_no > other.working_line_no or (
+            self.working_line_no == other.working_line_no
+            and self.working_line_pos > other.working_line_pos
+        )
 
     def __lt__(self, other: "PositionMarker") -> bool:
-        return self.working_loc < other.working_loc
+        return self.working_line_no < other.working_line_no or (
+            self.working_line_no == other.working_line_no
+            and self.working_line_pos < other.working_line_pos
+        )
 
     def __ge__(self, other: "PositionMarker") -> bool:
-        return self.working_loc >= other.working_loc
+        return self.working_line_no > other.working_line_no or (
+            self.working_line_no == other.working_line_no
+            and self.working_line_pos >= other.working_line_pos
+        )
 
     def __le__(self, other: "PositionMarker") -> bool:
-        return self.working_loc <= other.working_loc
+        return self.working_line_no < other.working_line_no or (
+            self.working_line_no == other.working_line_no
+            and self.working_line_pos <= other.working_line_pos
+        )
 
     def __eq__(self, other: Any) -> bool:
+        if other is self:
+            return True
         if not isinstance(other, PositionMarker):
             return False  # pragma: no cover
-        return self.working_loc == other.working_loc
+        return (
+            self.working_line_no == other.working_line_no
+            and self.working_line_pos == other.working_line_pos
+        )
 
     @property
     def working_loc(self) -> tuple[int, int]:
@@ -287,15 +304,34 @@ class PositionMarker:
         # No content?
         if not raw:
             return line_no, line_pos
-        split = raw.split("\n")
+        if "\n" not in raw:
+            return line_no, line_pos + len(raw)
         return (
-            line_no + len(split) - 1,
-            line_pos + len(raw) if len(split) == 1 else len(split[-1]) + 1,
+            line_no + raw.count("\n"),
+            len(raw) - raw.rfind("\n"),
         )
 
     def with_working_position(self, line_no: int, line_pos: int) -> "PositionMarker":
         """Copy this position and replace the working position."""
-        return self.__class__(
+        if (
+            self.working_line_no == line_no
+            and self.working_line_pos == line_pos
+            and line_no != -1
+            and line_pos != -1
+        ):
+            return self
+        cls = self.__class__
+        if cls is PositionMarker and line_no != -1 and line_pos != -1:
+            new = object.__new__(PositionMarker)
+            d = new.__dict__
+            sd = self.__dict__
+            d["source_slice"] = sd["source_slice"]
+            d["templated_slice"] = sd["templated_slice"]
+            d["templated_file"] = sd["templated_file"]
+            d["working_line_no"] = line_no
+            d["working_line_pos"] = line_pos
+            return new
+        return cls(
             source_slice=self.source_slice,
             templated_slice=self.templated_slice,
             templated_file=self.templated_file,
@@ -320,6 +356,24 @@ class PositionMarker:
         - Whether certain rules (such as JJ01) are triggered.
         """
         return self.templated_file.is_source_slice_literal(self.source_slice)
+
+    def is_semantically_literal_templated(self) -> bool:
+        """Whether all non-literal raw slices here are semantically literal.
+
+        This applies to placeholder-tagged template slices which are
+        semantically literal SQL (e.g. ``${catalog}``).
+        """
+        non_literal_slices = []
+        for raw_slice in self.templated_file.raw_sliced:
+            if raw_slice.end_source_idx() <= self.source_slice.start:
+                continue
+            if raw_slice.source_idx >= self.source_slice.stop:
+                break
+            if raw_slice.slice_type != "literal":
+                non_literal_slices.append(raw_slice)
+        return bool(non_literal_slices) and all(
+            raw_slice.tag == "literal" for raw_slice in non_literal_slices
+        )
 
     def source_str(self) -> str:
         """Returns the string in the source at this position."""
