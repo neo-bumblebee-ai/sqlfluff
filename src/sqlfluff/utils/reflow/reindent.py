@@ -12,6 +12,7 @@ from sqlfluff.core.helpers.slice import slice_length
 from sqlfluff.core.parser import (
     BaseSegment,
     NewlineSegment,
+    PositionMarker,
     RawSegment,
     WhitespaceSegment,
 )
@@ -151,6 +152,19 @@ class _IndentLine:
     def is_all_templates(self, elements: ReflowSequenceType) -> bool:
         """Is this line made up of just template elements?"""
         return all(block.is_all_unrendered() for block in self.iter_blocks(elements))
+
+    def is_unrendered_block(self, elements: ReflowSequenceType) -> bool:
+        """Is this line a whole template block which rendered nothing?"""
+        segments = list(self.iter_block_segments(elements))
+        if not segments or not all(seg.is_type("placeholder") for seg in segments):
+            return False
+        first = cast(TemplateSegment, segments[0])
+        last = cast(TemplateSegment, segments[-1])
+        return (
+            first.block_type == "block_start"
+            and last.block_type == "block_end"
+            and first.block_uuid == last.block_uuid
+        )
 
     def desired_indent_units(self, forced_indents: list[int]) -> int:
         """Calculate the desired indent units.
@@ -1441,6 +1455,22 @@ def _lint_line_starting_indent(
                 reflow_logger.debug("    Indent matches previous line. OK.")
                 return []
 
+        # Edge case: Unrendered blocks after dedents. The hidden content could
+        # belong either side of the dedents, so also allow the indent from
+        # before them. Untaken indents don't count, as they never indented.
+        first_point = indent_points[0]
+        if first_point.indent_impulse < 0 and indent_line.is_unrendered_block(elements):
+            inner_indent = _calculate_desired_starting_indent(
+                desired_indent_units=first_point.initial_indent_balance
+                - len(first_point.untaken_indents)
+                + len(forced_indents),
+                single_indent=single_indent,
+                starting_indent_compensation_spaces=starting_indent_compensation_spaces,
+            )
+            if current_indent == inner_indent:
+                reflow_logger.debug("    Unrendered block keeps inner indent. OK.")
+                return []
+
         # Edge case: Multiline comments. If the previous line was a multiline
         # comment and this line starts with a multiline comment, then we should
         # only lint the indent if it's _too small_. Otherwise we risk destroying
@@ -1578,7 +1608,7 @@ def _lint_line_untaken_positive_indents(
             elements[ip.idx] = new_point
             imbalanced_results += results
             imbalanced_forced.append(ip.closing_indent_balance)
-    if imbalanced_results:
+    if imbalanced_forced:
         # Keep track of the indents we forced, by returning them.
         return imbalanced_results, imbalanced_forced
 
@@ -1656,6 +1686,38 @@ def _lint_line_untaken_positive_indents(
     return results, [closing_trough]
 
 
+def _is_cte_query_end_bracket(elements: ReflowSequenceType, block_idx: int) -> bool:
+    """Match a CTE query bracket reached by LT07's WITH statement crawler."""
+    block = cast(ReflowBlock, elements[block_idx])
+    depth = block.depth_info
+    if (
+        "end_bracket" not in block.class_types
+        or depth.stack_depth < 3
+        or "common_table_expression" not in depth.stack_class_types[-2]
+        # Pipe WITH clauses contain CTEs too, but LT07 does not visit them.
+        or "with_compound_statement" not in depth.stack_class_types[-3]
+    ):
+        return False
+
+    cte_depth = depth.stack_depth - 2
+    cte_hash = depth.stack_hashes[cte_depth]
+    bracket_hash = depth.stack_hashes[-1]
+    # DuckDB's USING KEY (...) is also a direct bracketed child of the CTE.
+    # Only the last such child is the query. Do not rely on it being the last
+    # code child: PostgreSQL SEARCH/CYCLE clauses can follow the query.
+    for idx in range(block_idx + 2, len(elements), 2):
+        following = cast(ReflowBlock, elements[idx]).depth_info
+        if cte_hash not in following.stack_hash_set:
+            break
+        if (
+            following.stack_depth > cte_depth + 1
+            and "bracketed" in following.stack_class_types[cte_depth + 1]
+            and following.stack_hashes[cte_depth + 1] != bracket_hash
+        ):
+            return False
+    return True
+
+
 def _lint_line_untaken_negative_indents(
     elements: ReflowSequenceType,
     indent_line: _IndentLine,
@@ -1699,6 +1761,11 @@ def _lint_line_untaken_negative_indents(
         untaken_indents = set(ip.untaken_indents).difference(forced_indents)
         if covered_indents.issubset(untaken_indents):
             # Yep, untaken.
+            continue
+
+        # LT07 owns line breaks before CTE query closing brackets. Nested
+        # subqueries and CTE column lists still need normal dedent handling.
+        if _is_cte_query_end_bracket(elements, ip.idx + 1):
             continue
 
         # Edge Case: Comments. Since introducing the code to push indent effects
@@ -1843,7 +1910,7 @@ def _lint_line_buffer_indents(
     )
     # If we have any, bank them and return. We don't need to check for
     # negatives because we know we're on the way up.
-    if new_results:
+    if new_indents:
         results += new_results
         # Keep track of any indents we forced
         forced_indents.extend(new_indents)
@@ -2107,8 +2174,14 @@ def _calculate_indent_compensation(
     return 0
 
 
-def _source_char_len(elements: ReflowSequenceType) -> int:
+def _source_char_len(
+    elements: ReflowSequenceType, include_unrendered: bool = False
+) -> int:
     """Calculate length in the source file.
+
+    Literal source which this variant does not render (e.g. a skipped
+    branch or a macro body) has no raw. It only counts towards the
+    length if `include_unrendered` is True.
 
     NOTE: This relies heavily on the sequence already being
     split appropriately. It will raise errors if not.
@@ -2122,7 +2195,23 @@ def _source_char_len(elements: ReflowSequenceType) -> int:
     the source of quite a few fiddly sections.
     """
     char_len = 0
-    last_source_slice: Optional[slice] = None
+    # Source slices already counted. Segments can overlap in the
+    # source: a templated placeholder sits inside the slice of the
+    # segment containing it (e.g. a Jinja tag inside a comment), and
+    # the placeholder is yielded first. Counting both slices in full
+    # would count the tag twice, so only the parts of each slice not
+    # already covered are added.
+    counted_slices: set[tuple[int, int]] = set()
+    counted_positions: set[int] = set()
+
+    def _uncovered_len(source_slice: slice) -> int:
+        """Length of the parts of a slice not already counted."""
+        return sum(
+            1
+            for position in range(source_slice.start, source_slice.stop)
+            if position not in counted_positions
+        )
+
     for seg in chain.from_iterable(elem.segments for elem in elements):
         # Indent tokens occasionally have strange position markers.
         # They also don't have length so skip them.
@@ -2140,7 +2229,15 @@ def _source_char_len(elements: ReflowSequenceType) -> int:
             break
         source_slice = seg.pos_marker.source_slice
         # Is there a newline in the source string?
-        source_str = seg.pos_marker.source_str()
+        # NOTE: An edited literal keeps the source slice of what it replaced
+        # (e.g. a space which replaced a newline), so use its current text.
+        # A placeholder (e.g. an untaken jinja branch) has no text of its own,
+        # so always use its source.
+        source_str = (
+            seg.raw
+            if seg.pos_marker.is_literal() and not seg.is_type("placeholder")
+            else seg.pos_marker.source_str()
+        )
         if "\n" in source_str:
             # There is. Stop here. It's probably a complicated
             # jinja tag, so it's safer to stop here.
@@ -2148,31 +2245,99 @@ def _source_char_len(elements: ReflowSequenceType) -> int:
             # smarter about this, but for now this is ok. Without
             # an algorithm for layout out code _within_ jinja tags
             # we won't be able to suggest appropriate fixes.
-            char_len += source_str.index("\n")
+            char_len += _uncovered_len(
+                slice(source_slice.start, source_slice.start + source_str.index("\n"))
+            )
             break
         slice_len = slice_length(source_slice)
         # Only update the length if it's a new slice.
-        if source_slice != last_source_slice:
+        if (source_slice.start, source_slice.stop) not in counted_slices:
             # If it's got size in the template but not in the source, it's
             # probably an insertion.
             if seg.raw and not slice_len:
                 char_len += len(seg.raw)
-                # NOTE: Don't update the last_source_slice.
+                # NOTE: Don't mark the slice as covered.
             elif not slice_len:
                 # If it's not got a raw and no length, it's
                 # irrelevant. Ignore it. It's probably a meta.
                 continue
+            # Literal source which this variant does not render has
+            # no raw, but it still takes up space on the source line.
+            elif seg.pos_marker.is_literal() and not seg.raw:
+                if include_unrendered:
+                    char_len += _uncovered_len(source_slice)
+                    counted_positions.update(
+                        range(source_slice.start, source_slice.stop)
+                    )
+                counted_slices.add((source_slice.start, source_slice.stop))
             # Otherwise if we're literal, use the raw length
-            # because it might be an edit.
+            # because it might be an edit. Any part of the slice
+            # already counted (e.g. a placeholder inside it) is
+            # not counted again.
             elif seg.pos_marker.is_literal():
-                char_len += len(seg.raw)
-                last_source_slice = source_slice
+                char_len += max(
+                    len(seg.raw) - (max(slice_len, 0) - _uncovered_len(source_slice)), 0
+                )
+                counted_slices.add((source_slice.start, source_slice.stop))
+                counted_positions.update(range(source_slice.start, source_slice.stop))
             # Otherwise assume it's templated code.
             else:
-                char_len += slice_length(source_slice)
-                last_source_slice = source_slice
+                char_len += _uncovered_len(source_slice)
+                counted_slices.add((source_slice.start, source_slice.stop))
+                counted_positions.update(range(source_slice.start, source_slice.stop))
 
     return char_len
+
+
+def _source_span_anchor(seg: RawSegment, source_start: int, length: int) -> RawSegment:
+    """An anchor covering one unrendered source line.
+
+    A line that lives only inside a placeholder has no segment of its own.
+    The reported position is the span of that line in the source file.
+    """
+    pos = seg.pos_marker
+    assert pos is not None
+    return RawSegment(
+        raw="",
+        pos_marker=PositionMarker(
+            slice(source_start, source_start + length),
+            pos.templated_slice,
+            pos.templated_file,
+        ),
+    )
+
+
+def _unrendered_source_lines(
+    elements: ReflowSequenceType,
+) -> list[tuple[RawSegment, int]]:
+    """Source lines that start inside a placeholder of this reflow line.
+
+    A placeholder can hold several lines of the source file: the body of a
+    macro, a loop that did not run, or a multi-line comment. Those newlines
+    are not rendered, so the lines after them never become reflow lines of
+    their own. Returns ``(anchor, length)`` for each such line, measured in
+    the source file.
+    """
+    lines: list[tuple[RawSegment, int]] = []
+    seen: set[int] = set()
+    for seg in chain.from_iterable(elem.segments for elem in elements):
+        if not seg.is_type("placeholder") or not seg.pos_marker:
+            continue
+        source_slice = seg.pos_marker.source_slice
+        source = seg.pos_marker.templated_file.source_str
+        # A line starting at the end of the placeholder is not inside it.
+        newline = source.find("\n", source_slice.start, source_slice.stop - 1)
+        while newline != -1:
+            line_start = newline + 1
+            line_end = source.find("\n", line_start)
+            if line_end == -1:
+                line_end = len(source)
+            if line_start not in seen:
+                seen.add(line_start)
+                length = line_end - line_start
+                lines.append((_source_span_anchor(seg, line_start, length), length))
+            newline = source.find("\n", line_start, source_slice.stop - 1)
+    return lines
 
 
 def _rebreak_priorities(spans: list[_RebreakSpan]) -> dict[int, int]:
@@ -2704,6 +2869,12 @@ def lint_line_length(
     # Make a working copy to mutate.
     elem_buffer: ReflowSequenceType = elements.copy()
     line_buffer: ReflowSequenceType = []
+    # Only a templated file has placeholders which can hide source lines.
+    pos = elements[0].segments[0].pos_marker if elements[0].segments else None
+    templated = not pos or any(
+        file_slice.slice_type != "literal"
+        for file_slice in pos.templated_file.sliced_file
+    )
     results: list[LintResult] = []
 
     last_indent_idx: Optional[int] = None
@@ -2746,7 +2917,7 @@ def lint_line_length(
         # Get the length of all the elements on the line (other than the indent).
         # NOTE: This is the length in the _source_, because that's the line
         # length that the reader is actually looking at.
-        char_len = _source_char_len(line_buffer)
+        char_len = _source_char_len(line_buffer, include_unrendered=True)
 
         # Is the line over the limit length?
         line_len = len(current_indent) + char_len
@@ -2810,13 +2981,28 @@ def lint_line_length(
             # If we don't have any matched_indents, we don't have any options.
             # This could be for things like comment lines.
             desc = f"Line is too long ({line_len} > {line_length_limit})."
+            defer_to_fix = False
+            # If the line is only too long because of literal source which
+            # this variant does not render (e.g. a skipped branch or a macro
+            # body), report it but don't fix it here. A break next to that
+            # source can land inside the block, and it can conflict with the
+            # layout from a variant which renders the block. That variant
+            # supplies its own fix if its rendered line is too long.
+            if (
+                len(current_indent)
+                + _source_char_len(line_buffer, include_unrendered=False)
+                <= line_length_limit
+            ):
+                reflow_logger.debug("    Handling as long in unrendered source.")
+                fixes = []
+                defer_to_fix = True
             # Easiest option are lines ending with comments, but that aren't *all*
             # comments and the comment itself is shorter than the limit.
             # The reason for that last clause is that if the comment (plus an indent)
             # is already longer than the limit, then there's no point just putting it
             # on a new line - it will still fail - so it doesn't actually fix the issue.
             # Deal with them first.
-            if (
+            elif (
                 len(line_buffer) > 1
                 # We can only fix _inline_ comments in this way. Others should
                 # just be flagged as issues.
@@ -2935,6 +3121,41 @@ def lint_line_length(
                     fixes=fixes,
                     description=desc,
                     source="reflow.long_line",
+                    defer_to_fix=defer_to_fix,
+                )
+            )
+
+        # A placeholder can contain newlines the template did not render.
+        # Those source lines are part of this reflow line's buffer, and the
+        # check above only measured up to the first of them.
+        hidden_lines = _unrendered_source_lines(line_buffer) if templated else []
+        for anchor, hidden_len in hidden_lines:
+            anchor_line = anchor.pos_marker.line_no if anchor.pos_marker else "?"
+            if hidden_len <= line_length_limit:
+                reflow_logger.info(
+                    "    Unrendered line #%s. Length %s <= %s. OK.",
+                    anchor_line,
+                    hidden_len,
+                    line_length_limit,
+                )
+                continue
+            reflow_logger.info(
+                "    Unrendered line #%s. Length %s > %s. PROBLEM.",
+                anchor_line,
+                hidden_len,
+                line_length_limit,
+            )
+            results.append(
+                LintResult(
+                    anchor,
+                    fixes=[],
+                    description=(
+                        f"Line is too long ({hidden_len} > {line_length_limit})."
+                    ),
+                    source="reflow.long_line",
+                    # There is no rendered segment to rewrite here. A variant
+                    # which renders this line reports or fixes it itself.
+                    defer_to_fix=True,
                 )
             )
 

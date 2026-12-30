@@ -24,6 +24,7 @@ from sqlfluff.utils.reflow.reindent import (
     _crawl_indent_points,
     _IndentLine,
     _IndentPoint,
+    _unrendered_source_lines,
     lint_indent_points,
 )
 from sqlfluff.utils.reflow.sequence import ReflowSequence
@@ -1071,3 +1072,32 @@ def test_reflow_empty_inline_loop_comma(dialect, count):
         fixed = linter.lint_string(sql, fix=True)
         assert not fixed.violations
         assert fixed.fix_string()[0] == sql
+
+
+def test_unrendered_source_lines_measure_lines_inside_placeholders():
+    """Each source line that starts inside a placeholder is measured once.
+
+    A line starting where the placeholder ends is not inside it, and a
+    placeholder seen twice does not report its lines twice.
+    """
+    sql = (
+        "{% macro foo() %}\n"
+        "SELECT a_really_long_column_name_that_exceeds_the_limit_of_eighty_characters_here\n"
+        "{% endmacro %}1\n"
+    )
+    config = FluffConfig(overrides={"dialect": "ansi"})
+    tree = parse_ansi_string(sql, config)
+    body = next(
+        seg
+        for seg in tree.raw_segments
+        if seg.is_type("placeholder")
+        and seg.pos_marker.source_str().startswith("\nSELECT")
+    )
+
+    class _Bag:
+        def __init__(self, segs):
+            self.segments = segs
+
+    lines = _unrendered_source_lines([_Bag((body,)), _Bag((body,))])
+    assert [length for _, length in lines] == [len(sql.splitlines()[1])]
+    assert [anchor.pos_marker.line_no for anchor, _ in lines] == [2]

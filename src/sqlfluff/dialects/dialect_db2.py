@@ -14,6 +14,7 @@ from sqlfluff.core.parser import (
     Dedent,
     Delimited,
     IdentifierSegment,
+    ImplicitIndent,
     Indent,
     Nothing,
     OneOf,
@@ -74,6 +75,8 @@ db2_dialect.replace(
     ).copy(
         insert=[
             Ref("ReadOnlyClauseSegment"),
+            Ref("ForUpdateClauseSegment"),
+            Ref("OptimizeForClauseSegment"),
             Ref("IsolationClauseSegment"),
             Ref("RowMovementClauseSegment"),
             Ref("ViewCheckOptionClauseSegment"),
@@ -85,6 +88,8 @@ db2_dialect.replace(
         insert=[
             Ref.keyword("OFFSET"),
             Ref("ReadOnlyClauseSegment"),
+            Ref("ForUpdateClauseSegment"),
+            Ref("OptimizeForClauseSegment"),
             Ref("IsolationClauseSegment"),
             Ref("RowMovementClauseSegment"),
             Ref("ViewCheckOptionClauseSegment"),
@@ -96,6 +101,8 @@ db2_dialect.replace(
         insert=[
             Ref.keyword("OFFSET"),
             Ref("ReadOnlyClauseSegment"),
+            Ref("ForUpdateClauseSegment"),
+            Ref("OptimizeForClauseSegment"),
             Ref("IsolationClauseSegment"),
             Ref("RowMovementClauseSegment"),
             Ref("ViewCheckOptionClauseSegment"),
@@ -107,6 +114,8 @@ db2_dialect.replace(
         insert=[
             Ref.keyword("OFFSET"),
             Ref("ReadOnlyClauseSegment"),
+            Ref("ForUpdateClauseSegment"),
+            Ref("OptimizeForClauseSegment"),
             Ref("IsolationClauseSegment"),
             Ref("RowMovementClauseSegment"),
             Ref("ViewCheckOptionClauseSegment"),
@@ -118,6 +127,8 @@ db2_dialect.replace(
         insert=[
             Ref.keyword("OFFSET"),
             Ref("ReadOnlyClauseSegment"),
+            Ref("ForUpdateClauseSegment"),
+            Ref("OptimizeForClauseSegment"),
             Ref("IsolationClauseSegment"),
             Ref("RowMovementClauseSegment"),
             Ref("ViewCheckOptionClauseSegment"),
@@ -127,6 +138,8 @@ db2_dialect.replace(
         insert=[
             Ref.keyword("OFFSET"),
             Ref("ReadOnlyClauseSegment"),
+            Ref("ForUpdateClauseSegment"),
+            Ref("OptimizeForClauseSegment"),
             Ref("IsolationClauseSegment"),
             Ref("RowMovementClauseSegment"),
             Ref("ViewCheckOptionClauseSegment"),
@@ -374,6 +387,15 @@ db2_dialect.add(
             Sequence("NO", "ORDER"),
             "NOORDER",
         )
+    ),
+    # Attributes of a constraint, used by ALTER TABLE ... ALTER CHECK/FOREIGN KEY.
+    # https://www.ibm.com/docs/en/db2/11.5?topic=statements-alter-table
+    ConstraintAlterationGrammar=OneOf(
+        Sequence(OneOf("ENABLE", "DISABLE"), "QUERY", "OPTIMIZATION"),
+        "ENFORCED",
+        Sequence("NOT", "ENFORCED"),
+        "TRUSTED",
+        Sequence("NOT", "TRUSTED"),
     ),
 )
 
@@ -706,6 +728,267 @@ class TableConstraintSegment(ansi.TableConstraintSegment):
     )
 
 
+class PeriodDefinitionSegment(BaseSegment):
+    """A Db2 period definition for temporal tables.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-alter-table
+    """
+
+    type = "period_definition"
+    match_grammar = Sequence(
+        OneOf("SYSTEM_TIME", "BUSINESS_TIME"),
+        Bracketed(
+            Delimited(Ref("ColumnReferenceSegment")),
+        ),
+    )
+
+
+class AlterTableAddPartitionClauseSegment(BaseSegment):
+    """The ``ADD PARTITION`` clause of a Db2 ``ALTER TABLE`` statement.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-alter-table
+    """
+
+    type = "alter_table_add_partition_clause"
+    match_grammar = Sequence(
+        "ADD",
+        "PARTITION",
+        OneOf(
+            Sequence(
+                Ref("SingleIdentifierGrammar"),
+                AnySetOf(
+                    Ref("TablePartitionStartingClauseSegment"),
+                    Ref("TablePartitionEndingClauseSegment"),
+                    min_times=1,
+                ),
+            ),
+            AnySetOf(
+                Ref("TablePartitionStartingClauseSegment"),
+                Ref("TablePartitionEndingClauseSegment"),
+                min_times=1,
+            ),
+        ),
+        Ref("TablespaceClauseSegment", optional=True),
+    )
+
+
+class AlterTableAttachPartitionClauseSegment(BaseSegment):
+    """The ``ATTACH PARTITION`` clause of a Db2 ``ALTER TABLE`` statement.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-alter-table
+    """
+
+    type = "alter_table_attach_partition_clause"
+    match_grammar = Sequence(
+        "ATTACH",
+        "PARTITION",
+        OneOf(
+            Sequence(
+                Ref("SingleIdentifierGrammar"),
+                AnySetOf(
+                    Ref("TablePartitionStartingClauseSegment"),
+                    Ref("TablePartitionEndingClauseSegment"),
+                    optional=True,
+                ),
+            ),
+            AnySetOf(
+                Ref("TablePartitionStartingClauseSegment"),
+                Ref("TablePartitionEndingClauseSegment"),
+                min_times=1,
+            ),
+        ),
+        "FROM",
+        Ref("TableReferenceSegment"),
+        OneOf(
+            Sequence("BUILD", "MISSING", "INDEXES"),
+            Sequence("REQUIRE", "MATCHING", "INDEXES"),
+            optional=True,
+        ),
+    )
+
+
+class AlterTableDetachPartitionClauseSegment(BaseSegment):
+    """The ``DETACH PARTITION`` clause of a Db2 ``ALTER TABLE`` statement.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-alter-table
+    """
+
+    type = "alter_table_detach_partition_clause"
+    match_grammar = Sequence(
+        "DETACH",
+        "PARTITION",
+        Ref("SingleIdentifierGrammar"),
+        "INTO",
+        Ref("TableReferenceSegment"),
+    )
+
+
+class AlterTablePeriodClauseSegment(BaseSegment):
+    """The ``ADD``/``DROP PERIOD`` clauses of a Db2 ``ALTER TABLE`` statement.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-alter-table
+    """
+
+    type = "alter_table_period_clause"
+    match_grammar = OneOf(
+        Sequence(
+            "ADD",
+            "PERIOD",
+            Ref("PeriodDefinitionSegment"),
+        ),
+        Sequence(
+            "DROP",
+            "PERIOD",
+            OneOf("SYSTEM_TIME", "BUSINESS_TIME"),
+        ),
+    )
+
+
+class AlterTableVersioningClauseSegment(BaseSegment):
+    """The ``ADD``/``DROP VERSIONING`` clauses of a Db2 ``ALTER TABLE``.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-alter-table
+    """
+
+    type = "alter_table_versioning_clause"
+    match_grammar = OneOf(
+        Sequence(
+            "ADD",
+            "VERSIONING",
+            "USE",
+            "HISTORY",
+            "TABLE",
+            Ref("TableReferenceSegment"),
+        ),
+        Sequence("DROP", "VERSIONING"),
+    )
+
+
+class AlterTableSecurityPolicyClauseSegment(BaseSegment):
+    """The ``ADD``/``DROP SECURITY POLICY`` clauses of a Db2 ``ALTER TABLE``.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-alter-table
+    """
+
+    type = "alter_table_security_policy_clause"
+    match_grammar = OneOf(
+        Sequence("ADD", Ref("SecurityPolicyClauseGrammar")),
+        Sequence("DROP", "SECURITY", "POLICY"),
+    )
+
+
+class AlterTableDistributionClauseSegment(BaseSegment):
+    """The distribution clauses of a Db2 ``ALTER TABLE`` statement.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-alter-table
+    """
+
+    type = "alter_table_distribution_clause"
+    match_grammar = OneOf(
+        Sequence("ADD", Ref("DistributionClauseSegment")),
+        Sequence("DROP", "DISTRIBUTION"),
+    )
+
+
+class AlterTableRestrictOnDropClauseSegment(BaseSegment):
+    """The ``RESTRICT ON DROP`` clauses of a Db2 ``ALTER TABLE`` statement.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-alter-table
+    """
+
+    type = "alter_table_restrict_on_drop_clause"
+    match_grammar = OneOf(
+        Sequence("ADD", "RESTRICT", "ON", "DROP"),
+        Sequence("DROP", "RESTRICT", "ON", "DROP"),
+    )
+
+
+class AlterTableMaterializedQueryClauseSegment(BaseSegment):
+    """The materialized query clauses of a Db2 ``ALTER TABLE`` statement.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-alter-table
+    """
+
+    type = "alter_table_materialized_query_clause"
+    match_grammar = OneOf(
+        Sequence(
+            "ADD",
+            "MATERIALIZED",
+            "QUERY",
+            Bracketed(Ref("SelectableGrammar")),
+            AnySetOf(
+                Sequence("DATA", "INITIALLY", "DEFERRED"),
+                Sequence("REFRESH", OneOf("DEFERRED", "IMMEDIATE")),
+                Sequence(OneOf("ENABLE", "DISABLE"), "QUERY", "OPTIMIZATION"),
+                Sequence(
+                    "MAINTAINED",
+                    "BY",
+                    OneOf("SYSTEM", "USER", "REPLICATION", "FEDERATED_TOOL"),
+                ),
+            ),
+        ),
+        Sequence("DROP", "MATERIALIZED", "QUERY"),
+    )
+
+
+class AlterTableConstraintActionSegment(BaseSegment):
+    """Constraint actions in a Db2 ``ALTER TABLE`` statement.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-alter-table
+    """
+
+    type = "alter_table_constraint_action"
+    match_grammar = OneOf(
+        Sequence("DROP", "PRIMARY", "KEY"),
+        Sequence("DROP", "FOREIGN", "KEY", Ref("ObjectReferenceSegment")),
+        Sequence("DROP", "UNIQUE", Ref("ObjectReferenceSegment")),
+        Sequence("DROP", "CHECK", Ref("ObjectReferenceSegment")),
+        Sequence(
+            "ALTER",
+            "FOREIGN",
+            "KEY",
+            Ref("ObjectReferenceSegment"),
+            Ref("ConstraintAlterationGrammar"),
+        ),
+        Sequence(
+            "ALTER",
+            "CHECK",
+            Ref("ObjectReferenceSegment"),
+            Ref("ConstraintAlterationGrammar"),
+        ),
+    )
+
+
+class AlterTableOptionSegment(BaseSegment):
+    """Physical table options in a Db2 ``ALTER TABLE`` statement.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-alter-table
+    """
+
+    type = "alter_table_option"
+    match_grammar = OneOf(
+        Sequence(
+            Ref("DataCaptureClauseGrammar"),
+            Sequence("INCLUDE", "LONGVAR", "COLUMNS", optional=True),
+        ),
+        Sequence("APPEND", OneOf("ON", "OFF")),
+        Sequence(
+            OneOf("VOLATILE", Sequence("NOT", "VOLATILE")),
+            "CARDINALITY",
+        ),
+        Ref("CompressClauseGrammar"),
+        Sequence(OneOf("ACTIVATE", "DEACTIVATE"), Ref("ValueCompressionClauseGrammar")),
+        Sequence("PCTFREE", Ref("NumericLiteralSegment")),
+        Sequence("LOCKSIZE", OneOf("ROW", "BLOCKINSERT", "TABLE")),
+        Sequence("LOG", "INDEX", "BUILD", OneOf("NULL", "OFF", "ON")),
+        Sequence(
+            "ACTIVATE",
+            Ref("NotLoggedInitiallyClauseGrammar"),
+            Sequence("WITH", "EMPTY", "TABLE", optional=True),
+        ),
+    )
+
+
 class AlterTableStatementSegment(ansi.AlterTableStatementSegment):
     """An ``ALTER TABLE`` statement.
 
@@ -720,54 +1003,68 @@ class AlterTableStatementSegment(ansi.AlterTableStatementSegment):
         Ref("TableReferenceSegment"),
         OneOf(
             AnyNumberOf(
-                # ADD [COLUMN] column-definition or ADD table-constraint
-                Sequence(
-                    "ADD",
-                    Ref.keyword("COLUMN", optional=True),
-                    OneOf(
-                        Ref("TableConstraintSegment"),
-                        Ref("ColumnDefinitionSegment"),
-                    ),
-                ),
-                # DROP CONSTRAINT constraint-name
-                Sequence("DROP", "CONSTRAINT", Ref("ObjectReferenceSegment")),
-                # DROP [COLUMN] column-name [CASCADE | RESTRICT]
-                Ref("AlterTableDropColumnGrammar"),
-                # ALTER [COLUMN] column-name action
-                Sequence(
-                    "ALTER",
-                    Ref.keyword("COLUMN", optional=True),
-                    Ref("SingleIdentifierGrammar"),
-                    OneOf(
-                        Sequence("SET", "DATA", "TYPE", Ref("DatatypeSegment")),
-                        Sequence("SET", "DEFAULT", Ref("ExpressionSegment")),
-                        Sequence("SET", "NOT", "NULL"),
-                        Sequence("SET", "GENERATED", "ALWAYS"),
-                        Sequence("SET", "GENERATED", "BY", "DEFAULT"),
-                        Sequence(
-                            "SET",
-                            "INCREMENT",
-                            "BY",
-                            Ref("SignedSegmentGrammar", optional=True),
-                            Ref("NumericLiteralSegment"),
-                        ),
-                        Sequence("DROP", "DEFAULT"),
-                        Sequence("DROP", "NOT", "NULL"),
-                        Sequence(
-                            "RESTART",
-                            Ref.keyword("WITH", optional=True),
-                            Ref("SignedSegmentGrammar", optional=True),
-                            Ref("NumericLiteralSegment", optional=True),
+                OneOf(
+                    Ref("AlterTableAddPartitionClauseSegment"),
+                    Ref("AlterTableAttachPartitionClauseSegment"),
+                    Ref("AlterTableDetachPartitionClauseSegment"),
+                    Ref("AlterTableMaterializedQueryClauseSegment"),
+                    Ref("AlterTableSecurityPolicyClauseSegment"),
+                    Ref("AlterTableVersioningClauseSegment"),
+                    Ref("AlterTablePeriodClauseSegment"),
+                    Ref("AlterTableConstraintActionSegment"),
+                    Ref("AlterTableDistributionClauseSegment"),
+                    Ref("AlterTableRestrictOnDropClauseSegment"),
+                    # ADD [COLUMN] column-definition or ADD table-constraint
+                    Sequence(
+                        "ADD",
+                        Ref.keyword("COLUMN", optional=True),
+                        OneOf(
+                            Ref("TableConstraintSegment"),
+                            Ref("ColumnDefinitionSegment"),
                         ),
                     ),
-                ),
-                # RENAME COLUMN source-column-name TO target-column-name
-                Sequence(
-                    "RENAME",
-                    "COLUMN",
-                    Ref("SingleIdentifierGrammar"),
-                    "TO",
-                    Ref("SingleIdentifierGrammar"),
+                    # DROP CONSTRAINT constraint-name
+                    Sequence("DROP", "CONSTRAINT", Ref("ObjectReferenceSegment")),
+                    # DROP [COLUMN] column-name [CASCADE | RESTRICT]
+                    Ref("AlterTableDropColumnGrammar"),
+                    # ALTER [COLUMN] column-name action
+                    Sequence(
+                        "ALTER",
+                        Ref.keyword("COLUMN", optional=True),
+                        Ref("SingleIdentifierGrammar"),
+                        OneOf(
+                            Sequence("SET", "DATA", "TYPE", Ref("DatatypeSegment")),
+                            Sequence("SET", "DEFAULT", Ref("ExpressionSegment")),
+                            Sequence("SET", "NOT", "NULL"),
+                            Sequence("SET", "GENERATED", "ALWAYS"),
+                            Sequence("SET", "GENERATED", "BY", "DEFAULT"),
+                            Sequence(
+                                "SET",
+                                "INCREMENT",
+                                "BY",
+                                Ref("SignedSegmentGrammar", optional=True),
+                                Ref("NumericLiteralSegment"),
+                            ),
+                            Sequence("DROP", "DEFAULT"),
+                            Sequence("DROP", "NOT", "NULL"),
+                            Sequence(
+                                "RESTART",
+                                Ref.keyword("WITH", optional=True),
+                                Ref("SignedSegmentGrammar", optional=True),
+                                Ref("NumericLiteralSegment", optional=True),
+                            ),
+                        ),
+                    ),
+                    # RENAME COLUMN source-column-name TO target-column-name
+                    Sequence(
+                        "RENAME",
+                        "COLUMN",
+                        Ref("SingleIdentifierGrammar"),
+                        "TO",
+                        Ref("SingleIdentifierGrammar"),
+                    ),
+                    # Physical table options (COMPRESS, DATA CAPTURE, ...)
+                    Ref("AlterTableOptionSegment"),
                 ),
                 min_times=1,
             ),
@@ -1335,6 +1632,259 @@ class DropAliasStatementSegment(BaseSegment):
     )
 
 
+class DataChangeTableReferenceSegment(BaseSegment):
+    """A data change table reference in a Db2 ``FROM`` clause.
+
+    Db2 allows the result of a data change statement to be used like a table.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-select
+    """
+
+    type = "data_change_table_reference"
+
+    match_grammar = Sequence(
+        OneOf("FINAL", "OLD", "NEW"),
+        "TABLE",
+        Bracketed(
+            OneOf(
+                Ref("InsertStatementSegment"),
+                Ref("UpdateStatementSegment"),
+                Ref("DeleteStatementSegment"),
+                Ref("MergeStatementSegment"),
+            ),
+        ),
+    )
+
+
+class TableExpressionSegment(ansi.TableExpressionSegment):
+    """A table expression, including Db2 data change table references."""
+
+    match_grammar = ansi.TableExpressionSegment.match_grammar.copy(
+        insert=[Ref("DataChangeTableReferenceSegment")],
+        at=0,
+    )
+
+
+class ForUpdateClauseSegment(BaseSegment):
+    """The ``FOR UPDATE`` clause of a Db2 ``SELECT`` statement.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-select
+    """
+
+    type = "for_update_clause"
+
+    match_grammar = Sequence(
+        "FOR",
+        "UPDATE",
+        Sequence(
+            "OF",
+            Delimited(Ref("ColumnReferenceSegment")),
+            optional=True,
+        ),
+        Sequence("SKIP", "LOCKED", "DATA", optional=True),
+    )
+
+
+class OptimizeForClauseSegment(BaseSegment):
+    """The ``OPTIMIZE FOR n ROWS`` clause of a Db2 ``SELECT`` statement.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-select
+    """
+
+    type = "optimize_for_clause"
+
+    match_grammar = Sequence(
+        "OPTIMIZE",
+        "FOR",
+        Ref("NumericLiteralSegment"),
+        OneOf("ROW", "ROWS"),
+    )
+
+
+class CurrentOfCursorClauseSegment(BaseSegment):
+    """The ``CURRENT OF`` clause of a positioned Db2 ``UPDATE``/``DELETE``.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-update
+    """
+
+    type = "current_of_cursor_clause"
+
+    match_grammar = Sequence(
+        "CURRENT",
+        "OF",
+        Ref("SingleIdentifierGrammar"),
+    )
+
+
+class WhereClauseSegment(ansi.WhereClauseSegment):
+    """A ``WHERE`` clause, including Db2 ``WHERE CURRENT OF``."""
+
+    match_grammar = Sequence(
+        "WHERE",
+        ImplicitIndent,
+        OneOf(
+            Ref("CurrentOfCursorClauseSegment"),
+            OptionallyBracketed(Ref("ExpressionSegment")),
+        ),
+        Dedent,
+    )
+
+
+class IncludeColumnsClauseSegment(BaseSegment):
+    """The Db2 ``INCLUDE`` clause of ``INSERT`` and ``UPDATE``.
+
+    Each include column is a column name and a data type.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-insert
+    """
+
+    type = "include_columns_clause"
+
+    match_grammar = Sequence(
+        "INCLUDE",
+        Bracketed(Delimited(Ref("ColumnDefinitionSegment"))),
+    )
+
+
+class InsertStatementSegment(ansi.InsertStatementSegment):
+    """An ``INSERT`` statement, including the Db2 ``INCLUDE`` clause.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-insert
+    """
+
+    match_grammar = Sequence(
+        "INSERT",
+        "INTO",
+        Indent,
+        Ref("TableReferenceSegment"),
+        Dedent,
+        OneOf(
+            Ref("SelectableGrammar"),
+            Sequence(
+                Indent,
+                Ref("BracketedColumnReferenceListGrammar"),
+                Ref("IncludeColumnsClauseSegment", optional=True),
+                Dedent,
+                Ref("SelectableGrammar"),
+            ),
+            Sequence(
+                Ref("IncludeColumnsClauseSegment"),
+                Ref("SelectableGrammar"),
+            ),
+            Ref("DefaultValuesGrammar"),
+        ),
+    )
+
+
+class UpdateStatementSegment(ansi.UpdateStatementSegment):
+    """An ``UPDATE`` statement, including the Db2 ``INCLUDE`` clause.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-update
+    """
+
+    match_grammar = Sequence(
+        "UPDATE",
+        Indent,
+        Ref("TableReferenceSegment"),
+        Ref(
+            "AliasExpressionSegment",
+            exclude=OneOf(Ref.keyword("SET"), Ref.keyword("INCLUDE")),
+            optional=True,
+        ),
+        Ref("IncludeColumnsClauseSegment", optional=True),
+        Dedent,
+        Ref("SetClauseListSegment"),
+        Ref("FromClauseSegment", optional=True),
+        Ref("WhereClauseSegment", optional=True),
+    )
+
+
+class MergeSignalClauseSegment(BaseSegment):
+    """A ``SIGNAL`` action in a Db2 ``MERGE`` statement.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-merge
+    """
+
+    type = "merge_signal_clause"
+
+    match_grammar = Sequence(
+        "SIGNAL",
+        "SQLSTATE",
+        Ref("QuotedLiteralSegment"),
+        Sequence(
+            "SET",
+            "MESSAGE_TEXT",
+            Ref("EqualsSegment"),
+            Ref("ExpressionSegment"),
+            optional=True,
+        ),
+    )
+
+
+class MergeMatchedClauseSegment(ansi.MergeMatchedClauseSegment):
+    """The ``WHEN MATCHED`` clause, including the Db2 ``SIGNAL`` action."""
+
+    match_grammar = Sequence(
+        "WHEN",
+        "MATCHED",
+        Sequence("AND", Ref("ExpressionSegment"), optional=True),
+        "THEN",
+        Indent,
+        OneOf(
+            Ref("MergeUpdateClauseSegment"),
+            Ref("MergeDeleteClauseSegment"),
+            Ref("MergeSignalClauseSegment"),
+        ),
+        Dedent,
+    )
+
+
+class MergeNotMatchedClauseSegment(ansi.MergeNotMatchedClauseSegment):
+    """The ``WHEN NOT MATCHED`` clause, including the Db2 ``SIGNAL`` action."""
+
+    match_grammar = Sequence(
+        "WHEN",
+        "NOT",
+        "MATCHED",
+        Sequence("AND", Ref("ExpressionSegment"), optional=True),
+        "THEN",
+        Indent,
+        OneOf(
+            Ref("MergeInsertClauseSegment"),
+            Ref("MergeSignalClauseSegment"),
+        ),
+        Dedent,
+    )
+
+
+class MergeMatchSegment(ansi.MergeMatchSegment):
+    """The matching clauses of a Db2 ``MERGE`` statement."""
+
+    match_grammar = Sequence(
+        AnyNumberOf(
+            Ref("MergeMatchedClauseSegment"),
+            Ref("MergeNotMatchedClauseSegment"),
+            min_times=1,
+        ),
+        Sequence("ELSE", "IGNORE", optional=True),
+    )
+
+
+class MergeStatementSegment(ansi.MergeStatementSegment):
+    """A ``MERGE`` statement with Db2-specific trailing clauses.
+
+    https://www.ibm.com/docs/en/db2/11.5?topic=statements-merge
+    """
+
+    match_grammar = ansi.MergeStatementSegment.match_grammar.copy(
+        insert=[
+            Sequence("NOT", "ATOMIC", "CONTINUE", "ON", "SQLEXCEPTION", optional=True),
+            Sequence("QUERYNO", Ref("NumericLiteralSegment"), optional=True),
+            Ref("IsolationClauseSegment", optional=True),
+        ],
+    )
+
+
 class StatementSegment(ansi.StatementSegment):
     """An element in the targets of a select statement."""
 
@@ -1382,6 +1932,8 @@ class UnorderedSelectStatementSegment(ansi.UnorderedSelectStatementSegment):
     match_grammar = ansi.UnorderedSelectStatementSegment.match_grammar.copy(
         terminators=[
             Ref("ReadOnlyClauseSegment"),
+            Ref("ForUpdateClauseSegment"),
+            Ref("OptimizeForClauseSegment"),
             Ref("IsolationClauseSegment"),
             Ref("RowMovementClauseSegment"),
             Ref("ViewCheckOptionClauseSegment"),
@@ -1395,6 +1947,8 @@ class SetExpressionSegment(ansi.SetExpressionSegment):
     match_grammar = ansi.SetExpressionSegment.match_grammar.copy(
         insert=[
             Ref("ReadOnlyClauseSegment", optional=True),
+            Ref("ForUpdateClauseSegment", optional=True),
+            Ref("OptimizeForClauseSegment", optional=True),
             Ref("IsolationClauseSegment", optional=True),
         ],
         terminators=[
@@ -1410,6 +1964,8 @@ class SelectStatementSegment(ansi.SelectStatementSegment):
     match_grammar = ansi.SelectStatementSegment.match_grammar.copy(
         insert=[
             Ref("ReadOnlyClauseSegment", optional=True),
+            Ref("ForUpdateClauseSegment", optional=True),
+            Ref("OptimizeForClauseSegment", optional=True),
             Ref("IsolationClauseSegment", optional=True),
         ],
         terminators=[

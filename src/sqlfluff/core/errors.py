@@ -11,6 +11,7 @@ tracking.
 https://stackoverflow.com/questions/49715881/how-to-pickle-inherited-exceptions
 """
 
+import logging
 from typing import TYPE_CHECKING, Any, Optional, Union
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -167,9 +168,15 @@ class SQLTemplaterError(SQLBaseError):
 
 
 class SQLFluffSkipFile(RuntimeError):
-    """An error returned from a templater to skip a file."""
+    """Signal a skipped file and carry its logging preference back to the caller."""
 
-    pass
+    def __init__(self, *args: Any, warn: bool = True) -> None:
+        super().__init__(*args)
+        self.warn = warn
+
+    def log(self, logger: logging.Logger) -> None:
+        """Report the skip using the setting from the file that was skipped."""
+        logger.log(logging.WARNING if self.warn else logging.DEBUG, "%s", self)
 
 
 class SQLLexError(SQLBaseError):
@@ -249,9 +256,10 @@ class SQLParseError(SQLBaseError):
             SQLParseError with position information extracted from rs_error
         """
         error_msg = str(rs_error)
-        error_segment: Optional["BaseSegment"] = None
-        error_pos = getattr(rs_error, "pos", 0)
-        error_segment = segments[int(error_pos or 0)]
+        error_pos = int(getattr(rs_error, "pos", 0) or 0)
+        error_segment: Optional["BaseSegment"] = (
+            segments[error_pos] if 0 <= error_pos < len(segments) else None
+        )
 
         return cls(
             description=error_msg,
@@ -286,6 +294,31 @@ class SQLParseError(SQLBaseError):
         return _base_dict
 
 
+class SQLParseBudgetError(SQLParseError):
+    """An error raised when a parser safety budget is exceeded.
+
+    Used for ``max_parse_nodes``, ``max_parse_depth``, and
+    ``rust_parser_max_iterations`` limits so callers and ``ignore = parsing``
+    can distinguish budget exhaustion from ordinary SQL syntax errors.
+    """
+
+    _code = "PRS"
+    _identifier = "parse_budget"
+
+    # How each limit's message starts. The Rust parser reports these as plain
+    # strings, so the start of the message is all we have to tell them apart.
+    _message_prefixes = (
+        "Maximum parse node count exceeded",
+        "Maximum parse depth exceeded",
+        "Parser exceeded maximum iteration limit (",
+    )
+
+    @classmethod
+    def matches(cls, description: str) -> bool:
+        """Return True if an error message comes from a parser safety budget."""
+        return description.startswith(cls._message_prefixes)
+
+
 class SQLLintError(SQLBaseError):
     """An error which occurred during linting.
 
@@ -311,10 +344,12 @@ class SQLLintError(SQLBaseError):
         ignore: bool = False,
         fatal: bool = False,
         warning: Optional[bool] = None,
+        defer_to_fix: bool = False,
     ) -> None:
         self.segment = segment
         self.rule = rule
         self.fixes = fixes or []
+        self.defer_to_fix = defer_to_fix
         super().__init__(
             description=description,
             pos=segment.pos_marker if segment else None,
@@ -326,8 +361,12 @@ class SQLLintError(SQLBaseError):
     def __reduce__(
         self,
     ) -> tuple[type["SQLLintError"], tuple[Any, ...]]:
-        """Prepare the SQLLintError for pickling."""
-        return type(self), (
+        """Prepare the SQLLintError for pickling.
+
+        `defer_to_fix` is only passed when it is set, so a subclass which
+        keeps the older seven argument `__init__` still unpickles.
+        """
+        args: tuple[Any, ...] = (
             self.description,
             self.segment,
             self.rule,
@@ -336,6 +375,9 @@ class SQLLintError(SQLBaseError):
             self.fatal,
             self.warning,
         )
+        if self.defer_to_fix:
+            args += (self.defer_to_fix,)
+        return type(self), args
 
     def to_dict(self) -> SerializedObject:
         """Return a dict of properties.

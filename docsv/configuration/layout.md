@@ -177,6 +177,46 @@ SELECT
 FROM foo       AS bar;          -- and the FROM alias.
 ```
 
+### Aligning column definitions in CREATE TABLE
+
+The same mechanism can align column definitions in a `CREATE TABLE`
+statement. For example, this SQL:
+
+```sql
+CREATE TABLE foo (
+    id INT NOT NULL,
+    long_column_name VARCHAR(255) NOT NULL,
+    x BOOLEAN
+);
+```
+
+can be fixed to:
+
+```sql
+CREATE TABLE foo (
+    id               INT          NOT NULL,
+    long_column_name VARCHAR(255) NOT NULL,
+    x                BOOLEAN
+);
+```
+
+with this configuration:
+
+```ini
+[sqlfluff:layout:type:data_type]
+spacing_before = align
+align_within = create_table_statement
+
+[sqlfluff:layout:type:column_constraint_segment]
+spacing_before = align
+align_within = create_table_statement
+```
+
+The `data_type` entry aligns the data types. The `column_constraint_segment`
+entry aligns constraints such as `NOT NULL` in a separate column after the
+data type. If only the data types need to be aligned, the
+`column_constraint_segment` entry can be omitted.
+
 ## Templating and alignment coordinate space
 
 When using templating (e.g. Jinja), alignment is for human readability and
@@ -262,6 +302,31 @@ When controlling line breaks, we are trying to achieve a few different things:
    (e.g. `, my_column`) or *trailing* (e.g. `my_column,`). In
    less common cases, it may also be desirable for some elements to have both
    a line break *before and after* (e.g. a set operator such as `UNION`).
+
+### URL-only comments
+
+To ignore long inline comments that contain only one URL, set:
+
+```ini
+[sqlfluff:rules:layout.long_lines]
+ignore_url_comment_lines = True
+```
+
+This option defaults to `False`. It ignores standalone comments such as
+`-- https://example.com/a/long/path`, including indented comments and dialect
+comment prefixes such as MySQL's `#`. The URL must contain a scheme followed
+by `://` and one or more non-whitespace characters. The scheme starts with
+a letter and can contain letters, digits, `+`, `.`, and `-`. For example,
+`ftp://example.com/a/long/path` qualifies, while `mailto:user@example.com`
+does not.
+
+Lines with SQL before the comment,
+comment text before or after the URL, or multiple URLs still receive line
+length warnings. Block comments are not exempt.
+
+`ignore_comment_lines = True` continues to ignore all comment lines.
+Use `ignore_url_comment_lines` when ordinary comments should still be checked.
+A URL comment on the same source line as a template tag is not exempt.
 
 ### Long Lists
 
@@ -891,6 +956,39 @@ available:
     by the spacing found in a qualified identifier like
     `my_schema.my_table` which uses `touch:inline` or other clauses
     where we want to force some elements to be on the same line.
+
+  * `any` accepts the existing spacing on the same line, including no space.
+    Use it with `spacing_before` or `spacing_after` for the gap next to an
+    element, or with `spacing_within` for gaps inside it, including inside
+    nested elements.
+
+    For example, use this `.sqlfluff` file to keep the spacing after commas
+    while running only the spacing rule (`LT01`).
+
+    ```ini
+    [sqlfluff]
+    dialect = ansi
+    rules = LT01
+
+    [sqlfluff:layout:type:comma]
+    spacing_after = any
+    ```
+
+    Save this SQL as `query.sql`.
+
+    ```sql
+    SELECT  a ,b,   c FROM t;
+    ```
+
+    Running `sqlfluff fix query.sql` removes the extra space after `SELECT`
+    and the space before the first comma. It keeps zero spaces after the
+    first comma and three after the second.
+
+    ```sql
+    SELECT a,b,   c FROM t;
+    ```
+
+    If you omit `spacing_after = any`, `LT01` uses one space after each comma.
 
 * **Line Position**: set using the `line_position` option. By default
   this is unset, which implies no particular line position requirements. The

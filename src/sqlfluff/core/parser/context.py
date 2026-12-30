@@ -18,7 +18,8 @@ from typing import TYPE_CHECKING, Any, NoReturn, Optional
 from tqdm import tqdm
 
 from sqlfluff.core.config import progress_bar_configuration
-from sqlfluff.core.errors import SQLParseError
+from sqlfluff.core.errors import SQLParseBudgetError
+from sqlfluff.core.plugin.host import is_main_process
 
 if TYPE_CHECKING:  # pragma: no cover
     from sqlfluff.core.config import FluffConfig
@@ -153,7 +154,7 @@ class ParseContext:
         assert count >= 0
         self.current_parse_nodes += count
         if self.max_parse_nodes > 0 and self.current_parse_nodes > self.max_parse_nodes:
-            raise SQLParseError(
+            raise SQLParseBudgetError(
                 f"Maximum parse node count exceeded (limit {self.max_parse_nodes}). "
                 "This may indicate unusually large SQL or a malicious input."
             )
@@ -265,7 +266,7 @@ class ParseContext:
         self.match_segment = name
         self.match_depth += 1
         if self.max_parse_depth > 0 and self.match_depth > self.max_parse_depth:
-            raise SQLParseError(
+            raise SQLParseBudgetError(
                 f"Maximum parse depth exceeded (limit {self.max_parse_depth}). "
                 "This may indicate deeply nested SQL or a malicious input."
             )
@@ -301,6 +302,16 @@ class ParseContext:
                 the file.
         """
         assert not self._tqdm, "Attempted to re-initialise progressbar."
+        # Skip tqdm when disabled or inside a worker: tqdm.__new__ creates a
+        # multiprocessing.RLock semaphore even when disable=True, which leaks
+        # if a worker is terminated.
+        if (
+            progress_bar_configuration.disable_progress_bar is True
+            or not is_main_process.get()
+        ):
+            yield self
+            return
+
         self._tqdm = tqdm(
             # Progress is character by character in the *templated* file.
             total=last_char,
@@ -315,6 +326,7 @@ class ParseContext:
             yield self
         finally:
             self._tqdm.close()
+            self._tqdm = None
 
     def update_progress(self, char_idx: int) -> None:
         """Update the progress bar if configured.

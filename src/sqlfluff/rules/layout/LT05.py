@@ -1,12 +1,56 @@
 """Implementation of Rule LT05."""
 
-from typing import cast
+import re
+from typing import Optional, cast
 
-from sqlfluff.core.parser.segments import TemplateSegment
+from sqlfluff.core.parser.lexer import RegexLexer
+from sqlfluff.core.parser.segments import BaseSegment, TemplateSegment
 from sqlfluff.core.rules import LintResult, RuleContext
 from sqlfluff.core.rules.base import BaseRule
 from sqlfluff.core.rules.crawlers import RootOnlyCrawler
+from sqlfluff.core.rules.noqa import IgnoreMask
 from sqlfluff.utils.reflow.sequence import ReflowSequence
+
+_URL_COMMENT_RE = re.compile(r"[a-z][a-z0-9+.-]*://\S+", re.IGNORECASE)
+
+
+def _line_raw_index(root: BaseSegment, anchor: BaseSegment) -> Optional[int]:
+    """Index of ``anchor`` among the file's raw segments.
+
+    Anchors for source lines that the template did not render are created
+    for the report. They are not segments of the parsed tree, so this
+    returns None for them.
+    """
+    try:
+        return root.raw_segment_index(anchor)
+    except ValueError:
+        return None
+
+
+def _unrendered_line_comment(
+    anchor: BaseSegment, inline_comment: Optional[RegexLexer]
+) -> Optional[str]:
+    """Whether an unrendered source line is a comment line: "url", "comment" or None.
+
+    The line has no segments in the parsed tree, so this reads its source.
+    """
+    assert anchor.pos_marker
+    source = anchor.pos_marker.templated_file.source_str
+    start = anchor.pos_marker.source_slice.start
+    line = source[start : anchor.pos_marker.source_slice.stop]
+    match = inline_comment.search(line) if inline_comment else None
+    if match:
+        comment = line[match[0] : match[1]].lstrip("-#/").strip()
+        if not line[: match[0]].strip() and _URL_COMMENT_RE.fullmatch(comment):
+            return "url"
+        return "comment"
+    for open_mark, close_mark in (("/*", "*/"), ("{#", "#}")):
+        if open_mark in line or close_mark in line:
+            return "comment"
+        # Inside a comment which started on an earlier line.
+        if source.rfind(open_mark, 0, start) > source.rfind(close_mark, 0, start):
+            return "comment"
+    return None
 
 
 class Rule_LT05(BaseRule):
@@ -24,12 +68,14 @@ class Rule_LT05(BaseRule):
 
     config_keywords = [
         "ignore_comment_lines",
+        "ignore_url_comment_lines",
         "ignore_comment_clauses",
     ]
 
     def _eval(self, context: RuleContext) -> list[LintResult]:
         """Line is too long."""
         self.ignore_comment_lines: bool
+        self.ignore_url_comment_lines: bool
         self.ignore_comment_clauses: bool
         # Reflow and generate fixes.
         results = (
@@ -37,6 +83,58 @@ class Rule_LT05(BaseRule):
             .break_long_lines()
             .get_results()
         )
+
+        # Source lines the template did not render are not in the parsed
+        # tree, so the comment options look at their source text instead.
+        if self.ignore_comment_lines or self.ignore_url_comment_lines:
+            inline_comment = IgnoreMask._get_inline_comment_matcher(context.dialect)
+            for res in results[:]:
+                assert res.anchor
+                if _line_raw_index(context.segment, res.anchor) is not None:
+                    continue
+                kind = _unrendered_line_comment(res.anchor, inline_comment)
+                if (self.ignore_comment_lines and kind) or (
+                    self.ignore_url_comment_lines and kind == "url"
+                ):
+                    self.logger.debug("Purging result on unrendered comment line.")
+                    results.remove(res)
+
+        # Ignore lines which contain only a URL comment if appropriate.
+        if self.ignore_url_comment_lines and results:
+            assert context.segment.pos_marker
+            templated_file = context.segment.pos_marker.templated_file
+            source_lines = templated_file.source_str.split("\n")
+            templated_lines = templated_file.templated_str.split("\n")
+            url_comment_lines: set[int] = set()
+            for seg in context.segment.raw_segments:
+                if not seg.is_type("inline_comment"):
+                    continue
+                assert seg.pos_marker
+                comment_content = seg.raw
+                for prefix in seg.trim_start or ():
+                    if comment_content.startswith(prefix):
+                        comment_content = comment_content[len(prefix) :]
+                        break
+                if (
+                    seg.pos_marker.is_literal()
+                    and source_lines[seg.pos_marker.source_position()[0] - 1].strip()
+                    == seg.raw.strip()
+                    and templated_lines[
+                        seg.pos_marker.templated_position()[0] - 1
+                    ].strip()
+                    == seg.raw.strip()
+                    and _URL_COMMENT_RE.fullmatch(comment_content.strip())
+                ):
+                    url_comment_lines.add(seg.pos_marker.working_line_no)
+            for res in results[:]:
+                assert res.anchor
+                assert res.anchor.pos_marker
+                if res.anchor.pos_marker.working_line_no in url_comment_lines:
+                    self.logger.debug(
+                        "Purging result on long line with URL-only comment: %s",
+                        res.anchor.pos_marker.working_line_no,
+                    )
+                    results.remove(res)
 
         # Ignore any comment line if appropriate.
         if self.ignore_comment_lines:
@@ -59,7 +157,10 @@ class Rule_LT05(BaseRule):
                     continue
                 # Then look for comments on the rest of the line:
                 assert res.anchor.pos_marker
-                raw_idx = context.segment.raw_segment_index(res.anchor)
+                raw_idx = _line_raw_index(context.segment, res.anchor)
+                if raw_idx is None:
+                    # An unrendered source line, handled above.
+                    continue
                 for seg_idx in range(raw_idx, len(raw_segments)):
                     seg = raw_segments[seg_idx]
                     if (
@@ -101,7 +202,11 @@ class Rule_LT05(BaseRule):
                     "Expected fixes generated by `break_long_lines` to only have "
                     "`RawSegment` anchors."
                 )
-                raw_idx = context.segment.raw_segment_index(res.anchor)
+                raw_idx = _line_raw_index(context.segment, res.anchor)
+                if raw_idx is None:
+                    # A source line which the template did not render has no
+                    # parsed clauses to look at. Keep the result.
+                    continue
                 for seg_idx in range(raw_idx, len(raw_segments)):
                     seg = raw_segments[seg_idx]
                     if (
