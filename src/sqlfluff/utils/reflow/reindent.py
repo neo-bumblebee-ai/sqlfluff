@@ -12,6 +12,7 @@ from sqlfluff.core.helpers.slice import slice_length
 from sqlfluff.core.parser import (
     BaseSegment,
     NewlineSegment,
+    PositionMarker,
     RawSegment,
     WhitespaceSegment,
 )
@@ -2288,6 +2289,57 @@ def _source_char_len(
     return char_len
 
 
+def _source_span_anchor(seg: RawSegment, source_start: int, length: int) -> RawSegment:
+    """An anchor covering one unrendered source line.
+
+    A line that lives only inside a placeholder has no segment of its own.
+    The reported position is the span of that line in the source file.
+    """
+    pos = seg.pos_marker
+    assert pos is not None
+    return RawSegment(
+        raw="",
+        pos_marker=PositionMarker(
+            slice(source_start, source_start + length),
+            pos.templated_slice,
+            pos.templated_file,
+        ),
+    )
+
+
+def _unrendered_source_lines(
+    elements: ReflowSequenceType,
+) -> list[tuple[RawSegment, int]]:
+    """Source lines that start inside a placeholder of this reflow line.
+
+    A placeholder can hold several lines of the source file: the body of a
+    macro, a loop that did not run, or a multi-line comment. Those newlines
+    are not rendered, so the lines after them never become reflow lines of
+    their own. Returns ``(anchor, length)`` for each such line, measured in
+    the source file.
+    """
+    lines: list[tuple[RawSegment, int]] = []
+    seen: set[int] = set()
+    for seg in chain.from_iterable(elem.segments for elem in elements):
+        if not seg.is_type("placeholder") or not seg.pos_marker:
+            continue
+        source_slice = seg.pos_marker.source_slice
+        source = seg.pos_marker.templated_file.source_str
+        # A line starting at the end of the placeholder is not inside it.
+        newline = source.find("\n", source_slice.start, source_slice.stop - 1)
+        while newline != -1:
+            line_start = newline + 1
+            line_end = source.find("\n", line_start)
+            if line_end == -1:
+                line_end = len(source)
+            if line_start not in seen:
+                seen.add(line_start)
+                length = line_end - line_start
+                lines.append((_source_span_anchor(seg, line_start, length), length))
+            newline = source.find("\n", line_start, source_slice.stop - 1)
+    return lines
+
+
 def _rebreak_priorities(spans: list[_RebreakSpan]) -> dict[int, int]:
     """Process rebreak spans into opportunities to split lines.
 
@@ -2817,6 +2869,12 @@ def lint_line_length(
     # Make a working copy to mutate.
     elem_buffer: ReflowSequenceType = elements.copy()
     line_buffer: ReflowSequenceType = []
+    # Only a templated file has placeholders which can hide source lines.
+    pos = elements[0].segments[0].pos_marker if elements[0].segments else None
+    templated = not pos or any(
+        file_slice.slice_type != "literal"
+        for file_slice in pos.templated_file.sliced_file
+    )
     results: list[LintResult] = []
 
     last_indent_idx: Optional[int] = None
@@ -3064,6 +3122,40 @@ def lint_line_length(
                     description=desc,
                     source="reflow.long_line",
                     defer_to_fix=defer_to_fix,
+                )
+            )
+
+        # A placeholder can contain newlines the template did not render.
+        # Those source lines are part of this reflow line's buffer, and the
+        # check above only measured up to the first of them.
+        hidden_lines = _unrendered_source_lines(line_buffer) if templated else []
+        for anchor, hidden_len in hidden_lines:
+            anchor_line = anchor.pos_marker.line_no if anchor.pos_marker else "?"
+            if hidden_len <= line_length_limit:
+                reflow_logger.info(
+                    "    Unrendered line #%s. Length %s <= %s. OK.",
+                    anchor_line,
+                    hidden_len,
+                    line_length_limit,
+                )
+                continue
+            reflow_logger.info(
+                "    Unrendered line #%s. Length %s > %s. PROBLEM.",
+                anchor_line,
+                hidden_len,
+                line_length_limit,
+            )
+            results.append(
+                LintResult(
+                    anchor,
+                    fixes=[],
+                    description=(
+                        f"Line is too long ({hidden_len} > {line_length_limit})."
+                    ),
+                    source="reflow.long_line",
+                    # There is no rendered segment to rewrite here. A variant
+                    # which renders this line reports or fixes it itself.
+                    defer_to_fix=True,
                 )
             )
 
