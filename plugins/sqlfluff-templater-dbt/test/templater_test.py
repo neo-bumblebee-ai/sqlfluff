@@ -569,6 +569,8 @@ def test__templater_dbt_generic_test_uses_configured_vars(
             "select 1 from {{ model }}\n"
             "having count(*) < {{ var('min_rows') }}"
             " and {{ var('unset', 'fallback') }} = {{ var('missing') }}\n"
+            " and {{ var('unset', none) }} is null"
+            " and {{ var('unset', default=none) }} is null\n"
             "{% endtest %}\n"
         ),
         fname=fname,
@@ -576,6 +578,8 @@ def test__templater_dbt_generic_test_uses_configured_vars(
     )
     assert violations == []
     assert "count(*) < 5 and fallback = item" in templated_file.templated_str
+    # An explicit `none` default is kept, as in dbt.
+    assert "and None is null and None is null" in templated_file.templated_str
 
 
 def test__templater_dbt_generic_test_keeps_builtin_names(

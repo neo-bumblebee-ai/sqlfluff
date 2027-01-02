@@ -993,17 +993,18 @@ class DbtTemplater(JinjaTemplater):
         context: dict[str, Any] = dict(DBT_BUILTINS)
         # dbt only renders `{% if execute %}` branches while compiling.
         context["execute"] = True
-        # Compiled nodes get `var()` values from the dbt context config (passed
-        # to dbt as `--vars`). Use the same values here, so the linted SQL
-        # matches what dbt runs. Unset vars fall back to the builtin placeholder.
+        # `var()` returns values set in the dbt context config, which compiled
+        # nodes get as `--vars`. Vars from `dbt_project.yml` are not read here,
+        # so those use the default in the call, or the builtin placeholder.
         cli_vars = self._generic_test_vars(self._generic_test_config)
 
-        def _var(variable: str, default: Any = None) -> Any:
+        def _var(variable: str, *default: Any, **kwargs: Any) -> Any:
             if variable in cli_vars:
                 return cli_vars[variable]
-            if default is not None:
-                return default
-            return VarEmulator()
+            # Not `default=None`, so an explicit `none` default is kept.
+            if default:
+                return default[0]
+            return kwargs.get("default", VarEmulator())
 
         context["var"] = FunctionWrapper("var", _var)
         for name in _generic_test_arg_names(in_str):
